@@ -1,6 +1,11 @@
 SHELL := /bin/bash
 
 VM_NAME ?= quotes-vm
+VM_IMAGE ?= 24.04
+VM_CPUS ?= 2
+VM_MEMORY ?= 4G
+VM_DISK ?= 20G
+
 SSH_HOST ?= 127.0.0.1
 SSH_PORT ?= 2222
 SSH_KEY ?= $(HOME)/.ssh/quotes_lab_key
@@ -26,19 +31,33 @@ MULTIPASS ?= multipass.exe
 OUT_DIR ?= out
 OUT_FILE ?= $(OUT_DIR)/result.json
 
-.PHONY: all sync-ip provision run verify fault tunnel destroy
+.PHONY: all vm-up sync-ip provision run verify fault tunnel destroy
 
 all: provision run verify
 
-sync-ip:
+vm-up:
+	@if ! $(MULTIPASS) list --format csv 2>/dev/null | tr -d '\r' | awk -F, 'NR>1{print $$1}' | grep -qx "$(VM_NAME)"; then \
+		echo "Creating VM $(VM_NAME) (Ubuntu $(VM_IMAGE): $(VM_CPUS) CPU, $(VM_MEMORY) RAM, $(VM_DISK) disk)..."; \
+		$(MULTIPASS) launch --name "$(VM_NAME)" --cpus "$(VM_CPUS)" --memory "$(VM_MEMORY)" --disk "$(VM_DISK)" --cloud-init infra/cloud-init.yaml "$(VM_IMAGE)"; \
+	else \
+		STATE=$$($(MULTIPASS) list --format csv 2>/dev/null | tr -d '\r' | awk -F, -v name="$(VM_NAME)" 'NR>1 && $$1==name{print $$2}'); \
+		if [ "$$STATE" != "Running" ]; then \
+			echo "Starting VM $(VM_NAME)..."; \
+			$(MULTIPASS) start "$(VM_NAME)"; \
+		fi; \
+	fi
+
+sync-ip: vm-up
 	@mkdir -p "$(LAB_DIR)"
-	@NEW_IP=$$($(MULTIPASS) info "$(VM_NAME)" --format csv 2>/dev/null | tr -d '\r' | awk -F, 'NR==1{for(i=1;i<=NF;i++) if($$i=="Ipv4") col=i} NR==2{print $$col}'); \
-	test -n "$$NEW_IP" || { echo "Failed to get IP for $(VM_NAME)"; exit 1; }; \
+	@NEW_IP=$$($(MULTIPASS) list --format csv 2>/dev/null | tr -d '\r' | awk -F, -v name="$(VM_NAME)" 'NR==1{for(i=1;i<=NF;i++) if(tolower($$i)=="ipv4") col=i} NR>1 && $$1==name{print $$col}'); \
+	test -n "$$NEW_IP" || { echo "Failed to get IP for $(VM_NAME) (check 'multipass.exe list')"; exit 1; }; \
 	echo "$$NEW_IP" > "$(VM_IP_FILE)"; \
-	CUR_IP=$$(powershell.exe -NoProfile -Command "netsh interface portproxy show v4tov4" 2>/dev/null | awk '/0\.0\.0\.0[[:space:]]+$(SSH_PORT)/{print $$3}' | tr -d '\r'); \
+	CUR_IP=$$(powershell.exe -NoProfile -Command "netsh interface portproxy show v4tov4" 2>/dev/null | awk '$$1=="0.0.0.0" && $$2=="$(SSH_PORT)"{print $$3}' | tr -d '\r'); \
 	if [ "$$CUR_IP" != "$$NEW_IP" ]; then \
 		echo "Updating Windows portproxy $(SSH_PORT) -> $$NEW_IP (requires Administrator)..."; \
 		powershell.exe -NoProfile -Command "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile -Command \"netsh interface portproxy delete v4tov4 listenaddress=0.0.0.0 listenport=$(SSH_PORT) 2>\$$null; netsh interface portproxy add v4tov4 listenaddress=0.0.0.0 listenport=$(SSH_PORT) connectaddress=$$NEW_IP connectport=22\"'"; \
+		CHECK_IP=$$(powershell.exe -NoProfile -Command "netsh interface portproxy show v4tov4" 2>/dev/null | awk '$$1=="0.0.0.0" && $$2=="$(SSH_PORT)"{print $$3}' | tr -d '\r'); \
+		[ "$$CHECK_IP" = "$$NEW_IP" ] || { echo "Portproxy update failed: expected $$NEW_IP, got '$$CHECK_IP'"; exit 1; }; \
 	fi
 
 provision: sync-ip
@@ -49,16 +68,14 @@ provision: sync-ip
 	@cp "$(SSH_PUBKEY)" "$(LAB_PUBKEY)"
 	@chmod 644 "$(LAB_PUBKEY)"
 	@ssh-keyscan -p "$(SSH_PORT)" -H "$(SSH_HOST)" 2>/dev/null > "$(KNOWN_HOSTS)" || true
-	@printf -- "---\nall:\n  children:\n    scraper_vm:\n      hosts:\n        $(VM_NAME):\n          ansible_host: $(SSH_HOST)\n          ansible_port: $(SSH_PORT)\n          ansible_user: ubuntu\n          ansible_ssh_private_key_file: $(SSH_KEY)\n          ansible_ssh_common_args: \"-o StrictHostKeyChecking=no -o UserKnownHostsFile=$(CURDIR)/$(KNOWN_HOSTS)\"\n" > "$(INVENTORY)"
-	@if ssh -i "$(SSH_KEY)" -p "$(SSH_PORT)" -o StrictHostKeyChecking=no -o UserKnownHostsFile="$(KNOWN_HOSTS)" -o BatchMode=yes "admin@$(SSH_HOST)" true 2>/dev/null; then \
-		sed -i 's/ansible_user: ubuntu/ansible_user: admin/' "$(INVENTORY)"; \
-	else \
+	@printf -- "---\nall:\n  children:\n    scraper_vm:\n      hosts:\n        $(VM_NAME):\n          ansible_host: $(SSH_HOST)\n          ansible_port: $(SSH_PORT)\n          ansible_ssh_private_key_file: $(SSH_KEY)\n          ansible_ssh_common_args: \"-o StrictHostKeyChecking=no -o UserKnownHostsFile=$(CURDIR)/$(KNOWN_HOSTS)\"\n" > "$(INVENTORY)"
+	@if ! ssh -i "$(SSH_KEY)" -p "$(SSH_PORT)" -o StrictHostKeyChecking=no -o UserKnownHostsFile="$(KNOWN_HOSTS)" -o BatchMode=yes "admin@$(SSH_HOST)" true 2>/dev/null; then \
 		PUBKEY=$$(cat "$(LAB_PUBKEY)"); \
-		$(MULTIPASS) exec "$(VM_NAME)" -- bash -lc "mkdir -p /home/ubuntu/.ssh && chmod 700 /home/ubuntu/.ssh && grep -qxF '$$PUBKEY' /home/ubuntu/.ssh/authorized_keys 2>/dev/null || echo '$$PUBKEY' >> /home/ubuntu/.ssh/authorized_keys; chmod 600 /home/ubuntu/.ssh/authorized_keys && chown -R ubuntu:ubuntu /home/ubuntu/.ssh"; \
-		$(ANSIBLE_ENV) ansible-playbook -i "$(INVENTORY)" infra/ansible/playbooks/bootstrap.yml -e "admin_ssh_pubkey_path=$(CURDIR)/$(LAB_PUBKEY)" && \
-		sed -i 's/ansible_user: ubuntu/ansible_user: admin/' "$(INVENTORY)"; \
+		$(MULTIPASS) exec "$(VM_NAME)" -- sudo bash -lc "id bootstrap >/dev/null 2>&1 || { echo 'User bootstrap not found (launch VM with --cloud-init infra/cloud-init.yaml)'; exit 1; }; mkdir -p /home/bootstrap/.ssh && chmod 700 /home/bootstrap/.ssh && (grep -qxF '$$PUBKEY' /home/bootstrap/.ssh/authorized_keys 2>/dev/null || echo '$$PUBKEY' >> /home/bootstrap/.ssh/authorized_keys) && chmod 600 /home/bootstrap/.ssh/authorized_keys && chown -R bootstrap:bootstrap /home/bootstrap/.ssh"; \
+		$(ANSIBLE_ENV) ansible-playbook -i "$(INVENTORY)" infra/ansible/playbooks/bootstrap.yml -e "admin_ssh_pubkey_path=$(CURDIR)/$(LAB_PUBKEY)"; \
 	fi
-	@$(ANSIBLE_ENV) ansible-playbook -i "$(INVENTORY)" infra/ansible/playbooks/site.yml -e "admin_ssh_pubkey_path=$(CURDIR)/$(LAB_PUBKEY)"
+	@printf "          ansible_user: admin\n" >> "$(INVENTORY)"
+	@$(ANSIBLE_ENV) ansible-playbook -i "$(INVENTORY)" infra/ansible/playbooks/site.yml --tags docker_engine,scraper
 
 run: sync-ip
 	@mkdir -p "$(LAB_DIR)" "$(OUT_DIR)"

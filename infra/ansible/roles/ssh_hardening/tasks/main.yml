@@ -12,8 +12,16 @@
   ansible.builtin.command: /usr/sbin/sshd -t
   changed_when: false
 
+- name: Terminate remaining bootstrap user sessions and processes
+  ansible.builtin.shell: |
+    loginctl terminate-user bootstrap 2>/dev/null || true
+    pkill -KILL -u bootstrap 2>/dev/null || true
+    sleep 1
+  changed_when: false
+
 - name: Remove temporary bootstrap user
   ansible.builtin.user:
     name: bootstrap
     state: absent
     remove: true
+    force: true
