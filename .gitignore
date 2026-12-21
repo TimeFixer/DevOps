@@ -8,3 +8,9 @@ crash.log
 .env
 .lab/
 infra/ansible/inventories/lab/
+.env.*
+!.env.example
+.vercel
+.smoke-tmp
+apps/web/dist
+*.log

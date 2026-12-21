@@ -1,0 +1,16 @@
+{
+  "name": "@quotes/shared",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./db": "./src/db.js",
+    "./validate": "./src/validate.js",
+    "./queue": "./src/queue.js",
+    "./env": "./src/env.js"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^0.10.4",
+    "@upstash/qstash": "^2.7.12"
+  }
+}
