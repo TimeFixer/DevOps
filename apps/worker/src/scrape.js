@@ -4,6 +4,7 @@ import { chromium as pwChromium } from 'playwright-core';
 
 async function launchBrowser() {
   if (process.env.VERCEL) {
+    chromium.setGraphicsMode = false;
     const executablePath = await chromium.executablePath();
     return pwChromium.launch({
       args: chromium.args,
