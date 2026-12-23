@@ -1,7 +1,16 @@
 import { Receiver } from '@upstash/qstash';
 import { getJobById, markJobRunning, markJobDone, markJobFailed } from '@quotes/shared/db';
 import { validateTargetUrl } from '@quotes/shared/validate';
+import {
+  Sentry,
+  initNodeObservability,
+  runWithTrace,
+  setJobContext,
+  flushObservability
+} from '@quotes/shared/observability';
 import { scrapePage } from './scrape.js';
+
+initNodeObservability('worker');
 
 function sendJson(res, status, data) {
   res.statusCode = status;
@@ -78,34 +87,137 @@ export function createWorkerHandler(deps = {}) {
       return sendJson(res, 400, { error: 'Missing job_id or url' });
     }
 
-    const existing = await dbGet(jobId);
-    if (!existing) {
-      return sendJson(res, 404, { error: 'Job not found' });
-    }
-
-    // Идемпотентность: повторная доставка уже выполненного job_id не перезаписывает результат
-    if (existing.status === 'done') {
-      return sendJson(res, 200, { ok: true, idempotent: true, job_id: jobId });
-    }
-
-    const valid = validateTargetUrl(targetUrl);
-    if (!valid.ok) {
-      await dbFail(jobId, valid.error);
-      return sendJson(res, 200, { ok: false, status: 'failed', error: valid.error });
-    }
-
-    await dbRun(jobId);
+    const traceHeaders = payload?.trace || {
+      sentryTrace: req.headers['sentry-trace'],
+      baggage: req.headers.baggage
+    };
 
     try {
-      const result = await runScraper(valid.url);
-      await dbDone(jobId, result);
-      return sendJson(res, 200, { ok: true, status: 'done', job_id: jobId });
-    } catch (err) {
-      const msg = err?.message || 'Scraper execution failed';
-      console.error(`[worker] job ${jobId} failed:`, msg);
-      await dbFail(jobId, msg);
-      // Возвращаем 200 после фиксации failed, чтобы QStash не гонял битый URL по кругу
-      return sendJson(res, 200, { ok: false, status: 'failed', job_id: jobId, error: msg });
+      return await runWithTrace(traceHeaders, async () => {
+        return Sentry.startSpan(
+          {
+            name: 'worker.consume',
+            op: 'worker.consume',
+            forceTransaction: true,
+            attributes: {
+              job_id: jobId,
+              component: 'worker',
+              operation: 'worker.consume',
+              job_status: 'running'
+            }
+          },
+          async (rootSpan) => {
+            setJobContext({
+              component: 'worker',
+              jobId,
+              operation: 'worker.consume',
+              status: 'running'
+            });
+
+            const existing = await dbGet(jobId);
+            if (!existing) {
+              return sendJson(res, 404, { error: 'Job not found' });
+            }
+
+            // Идемпотентность: повторная доставка уже выполненного job_id не перезаписывает результат
+            if (existing.status === 'done') {
+              rootSpan.setAttribute('job_status', 'done');
+              rootSpan.setAttribute('idempotent_skip', true);
+              return sendJson(res, 200, { ok: true, idempotent: true, job_id: jobId });
+            }
+
+            const valid = validateTargetUrl(targetUrl);
+            if (!valid.ok) {
+              setJobContext({
+                component: 'worker',
+                jobId,
+                operation: 'worker.consume',
+                status: 'failed'
+              });
+              rootSpan.setAttribute('job_status', 'failed');
+              await dbFail(jobId, valid.error);
+              return sendJson(res, 200, { ok: false, status: 'failed', error: valid.error });
+            }
+
+            await dbRun(jobId);
+
+            try {
+              const result = await Sentry.startSpan(
+                {
+                  name: 'scraper.fetch',
+                  op: 'scraper.fetch',
+                  attributes: {
+                    job_id: jobId,
+                    component: 'worker',
+                    operation: 'scraper.fetch',
+                    job_status: 'running'
+                  }
+                },
+                async () => {
+                  setJobContext({
+                    component: 'worker',
+                    jobId,
+                    operation: 'scraper.fetch',
+                    status: 'running'
+                  });
+                  return runScraper(valid.url);
+                }
+              );
+
+              await Sentry.startSpan(
+                {
+                  name: 'result.store',
+                  op: 'result.store',
+                  attributes: {
+                    job_id: jobId,
+                    component: 'worker',
+                    operation: 'result.store',
+                    job_status: 'done'
+                  }
+                },
+                async () => {
+                  setJobContext({
+                    component: 'worker',
+                    jobId,
+                    operation: 'result.store',
+                    status: 'done'
+                  });
+                  await dbDone(jobId, result);
+                }
+              );
+
+              rootSpan.setAttribute('job_status', 'done');
+              return sendJson(res, 200, { ok: true, status: 'done', job_id: jobId });
+            } catch (err) {
+              const msg = err?.message || 'Scraper execution failed';
+              console.error(`[worker] job ${jobId} failed:`, msg);
+              setJobContext({
+                component: 'worker',
+                jobId,
+                operation: 'scraper.fetch',
+                status: 'failed'
+              });
+              rootSpan.setAttribute('job_status', 'failed');
+              Sentry.captureException(err, {
+                tags: {
+                  component: 'worker',
+                  job_id: jobId,
+                  operation: 'scraper.fetch',
+                  job_status: 'failed'
+                },
+                extra: {
+                  target_url: valid.url,
+                  reason: msg
+                }
+              });
+              await dbFail(jobId, msg);
+              return sendJson(res, 200, { ok: false, status: 'failed', job_id: jobId, error: msg });
+            }
+          }
+        );
+      });
+    } finally {
+      await flushObservability();
     }
   };
 }

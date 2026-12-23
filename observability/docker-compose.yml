@@ -1,0 +1,77 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    command: ["postgres", "-c", "max_locks_per_transaction=256"]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-glitchtip}
+      POSTGRES_USER: ${POSTGRES_USER:-glitchtip}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-glitchtip_secret}
+    volumes:
+      - glitchtip_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-glitchtip} -d ${POSTGRES_DB:-glitchtip}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  valkey:
+    image: valkey/valkey:7.2-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8025:8025"
+      - "127.0.0.1:1025:1025"
+
+  glitchtip:
+    image: glitchtip/glitchtip:6
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    environment:
+      SERVER_ROLE: all_in_one
+      PORT: "8000"
+      DATABASE_URL: postgres://${POSTGRES_USER:-glitchtip}:${POSTGRES_PASSWORD:-glitchtip_secret}@postgres:5432/${POSTGRES_DB:-glitchtip}
+      VALKEY_URL: redis://valkey:6379/0
+      SECRET_KEY: ${GLITCHTIP_SECRET_KEY:?Set GLITCHTIP_SECRET_KEY in observability/.env}
+      GLITCHTIP_DOMAIN: ${GLITCHTIP_DOMAIN:-http://localhost:8000}
+      EMAIL_URL: ${GLITCHTIP_EMAIL_URL:-smtp://mailpit:1025}
+      DEFAULT_FROM_EMAIL: ${GLITCHTIP_FROM_EMAIL:-alerts@quotes-scraper.local}
+      ENABLE_ORGANIZATION_CREATION: "true"
+      PROXY_ENV: "true"
+      HTTP_PROXY: ${OUTBOUND_PROXY:-http://host.docker.internal:10809}
+      HTTPS_PROXY: ${OUTBOUND_PROXY:-http://host.docker.internal:10809}
+      NO_PROXY: "localhost,127.0.0.1,postgres,valkey,mailpit,glitchtip"
+    volumes:
+      - glitchtip_uploads:/code/uploads
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://glitchtip:8000"]
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
+    depends_on:
+      - glitchtip
+
+volumes:
+  glitchtip_pgdata:
+  glitchtip_uploads:

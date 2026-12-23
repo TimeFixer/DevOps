@@ -14,3 +14,4 @@ infra/ansible/inventories/lab/
 .smoke-tmp
 apps/web/dist
 *.log
+observability/.env

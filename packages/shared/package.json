@@ -7,10 +7,12 @@
     "./db": "./src/db.js",
     "./validate": "./src/validate.js",
     "./queue": "./src/queue.js",
-    "./env": "./src/env.js"
+    "./env": "./src/env.js",
+    "./observability": "./src/observability.js"
   },
   "dependencies": {
     "@neondatabase/serverless": "^0.10.4",
+    "@sentry/node": "^11.29.0",
     "@upstash/qstash": "^2.7.12"
   }
 }

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Sentry } from './observability.js';
 
 const API_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:3001').replace(/\/$/, '');
 const POLL_INTERVAL_MS = 2000;
@@ -11,13 +12,35 @@ const PRESETS = [
   { label: 'Ошибочный URL (failed)', url: 'https://nonexistent.invalid' }
 ];
 
-
 const STATUS_LABELS = {
   queued: 'В очереди (queued)',
   running: 'Выполняется (running)',
   done: 'Готово (done)',
   failed: 'Ошибка (failed)'
 };
+
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    if (signal) {
+      signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer);
+          reject(new DOMException('Aborted', 'AbortError'));
+        },
+        { once: true }
+      );
+    }
+  });
+}
+
+function CrashTrigger({ shouldCrash }) {
+  if (shouldCrash) {
+    throw new Error('Simulated unhandled React frontend error for GlitchTip');
+  }
+  return null;
+}
 
 export default function App() {
   const [url, setUrl] = useState('https://quotes.toscrape.com/js');
@@ -27,15 +50,11 @@ export default function App() {
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [submitting, setSubmitting] = useState(false);
+  const [triggerCrash, setTriggerCrash] = useState(false);
 
-  const pollTimerRef = useRef(null);
   const abortRef = useRef(null);
 
   function stopPolling() {
-    if (pollTimerRef.current) {
-      clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
@@ -68,55 +87,90 @@ export default function App() {
     return data;
   }
 
-  async function startPolling(id) {
+  async function startPolling(id, traceData) {
     const controller = new AbortController();
     abortRef.current = controller;
     const deadline = Date.now() + POLL_TIMEOUT_MS;
 
-    const tick = async () => {
-      if (controller.signal.aborted) return;
+    const runPoll = () =>
+      Sentry.startSpan(
+        {
+          name: 'ui.poll_result',
+          op: 'ui.poll_result',
+          forceTransaction: true,
+          attributes: {
+            job_id: id,
+            component: 'frontend',
+            operation: 'ui.poll_result',
+            job_status: 'queued'
+          }
+        },
+        async (span) => {
+          Sentry.setTag('component', 'frontend');
+          Sentry.setTag('job_id', id);
+          Sentry.setTag('operation', 'ui.poll_result');
+          Sentry.setTag('job_status', 'queued');
 
-      if (Date.now() > deadline) {
-        stopPolling();
-        setStatus('failed');
-        setError('Превышен общий таймаут ожидания результата (90 сек). Попробуйте повторить запрос.');
-        return;
-      }
+          try {
+            await sleep(500, controller.signal);
 
-      try {
-        const state = await fetchJson(`/jobs/${encodeURIComponent(id)}`, {
-          signal: controller.signal
-        });
+            while (!controller.signal.aborted) {
+              if (Date.now() > deadline) {
+                span.setAttribute('job_status', 'failed');
+                Sentry.setTag('job_status', 'failed');
+                setStatus('failed');
+                setError('Превышен общий таймаут ожидания результата (90 сек). Попробуйте повторить запрос.');
+                return;
+              }
 
-        setStatus(state.status);
-        setJobMeta(state);
+              const state = await fetchJson(`/jobs/${encodeURIComponent(id)}`, {
+                signal: controller.signal
+              });
 
-        if (state.status === 'done') {
-          const payload = await fetchJson(`/jobs/${encodeURIComponent(id)}/result`, {
-            signal: controller.signal
-          });
-          setResult(payload.result);
-          setError(null);
-          stopPolling();
-          return;
+              setStatus(state.status);
+              setJobMeta(state);
+              span.setAttribute('job_status', state.status);
+              Sentry.setTag('job_status', state.status);
+
+              if (state.status === 'done') {
+                const payload = await fetchJson(`/jobs/${encodeURIComponent(id)}/result`, {
+                  signal: controller.signal
+                });
+                setResult(payload.result);
+                setError(null);
+                return;
+              }
+
+              if (state.status === 'failed') {
+                setError(state.error || 'Скрапер завершился с ошибкой.');
+                return;
+              }
+
+              await sleep(POLL_INTERVAL_MS, controller.signal);
+            }
+          } catch (err) {
+            if (err.name === 'AbortError') return;
+            span.setAttribute('job_status', 'failed');
+            Sentry.setTag('job_status', 'failed');
+            Sentry.captureException(err);
+            setStatus('failed');
+            setError(err.message);
+          } finally {
+            if (abortRef.current === controller) {
+              abortRef.current = null;
+            }
+          }
         }
+      );
 
-        if (state.status === 'failed') {
-          setError(state.error || 'Скрапер завершился с ошибкой.');
-          stopPolling();
-          return;
-        }
-
-        pollTimerRef.current = setTimeout(tick, POLL_INTERVAL_MS);
-      } catch (err) {
-        if (err.name === 'AbortError') return;
-        stopPolling();
-        setStatus('failed');
-        setError(err.message);
-      }
-    };
-
-    pollTimerRef.current = setTimeout(tick, 500);
+    if (traceData?.['sentry-trace']) {
+      await Sentry.continueTrace(
+        { sentryTrace: traceData['sentry-trace'], baggage: traceData.baggage },
+        runPoll
+      );
+    } else {
+      await runPoll();
+    }
   }
 
   async function submitJob(targetUrl) {
@@ -128,20 +182,53 @@ export default function App() {
     setJobId(null);
     setStatus(null);
 
+    let created = null;
+    let traceData = null;
+
     try {
-      const created = await fetchJson('/jobs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: targetUrl.trim() })
-      });
+      await Sentry.startSpan(
+        {
+          name: 'ui.submit_job',
+          op: 'ui.submit_job',
+          forceTransaction: true,
+          attributes: {
+            component: 'frontend',
+            operation: 'ui.submit_job',
+            job_status: 'queued'
+          }
+        },
+        async (span) => {
+          Sentry.setTag('component', 'frontend');
+          Sentry.setTag('operation', 'ui.submit_job');
+          Sentry.setTag('job_status', 'queued');
+
+          traceData = Sentry.getTraceData();
+          const headers = { 'Content-Type': 'application/json' };
+          if (traceData?.['sentry-trace']) headers['sentry-trace'] = traceData['sentry-trace'];
+          if (traceData?.baggage) headers.baggage = traceData.baggage;
+
+          created = await fetchJson('/jobs', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ url: targetUrl.trim() })
+          });
+
+          span.setAttribute('job_id', created.job_id);
+          Sentry.setTag('job_id', created.job_id);
+        }
+      );
 
       setJobId(created.job_id);
       setStatus(created.status || 'queued');
-      await startPolling(created.job_id);
+      setSubmitting(false);
+      await startPolling(created.job_id, traceData);
     } catch (err) {
+      Sentry.setTag('component', 'frontend');
+      Sentry.setTag('operation', 'ui.submit_job');
+      Sentry.setTag('job_status', 'failed');
+      Sentry.captureException(err);
       setStatus('failed');
       setError(err.message);
-    } finally {
       setSubmitting(false);
     }
   }
@@ -159,6 +246,8 @@ export default function App() {
 
   return (
     <main className="container">
+      <CrashTrigger shouldCrash={triggerCrash} />
+
       <section className="card">
         <h1>Cloud Async Scraper</h1>
         <p className="subtitle">
@@ -195,6 +284,18 @@ export default function App() {
               {preset.label}
             </button>
           ))}
+          <button
+            type="button"
+            className="preset-btn"
+            onClick={() => {
+              Sentry.setTag('job_id', jobId || 'ui-unhandled-error');
+              Sentry.setTag('operation', 'ui.render');
+              Sentry.setTag('job_status', 'failed');
+              setTriggerCrash(true);
+            }}
+          >
+            Тест ошибки UI
+          </button>
         </div>
       </section>
 

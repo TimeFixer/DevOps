@@ -1,10 +1,12 @@
 import { Client } from '@upstash/qstash';
 
-export async function enqueueJob({ job_id, url }) {
+export async function enqueueJob({ job_id, url, trace = null }) {
   const workerUrl = process.env.WORKER_URL;
   if (!workerUrl) {
     throw new Error('WORKER_URL is not configured');
   }
+
+  const payload = trace?.sentryTrace ? { job_id, url, trace } : { job_id, url };
 
   // Только для локальной разработки (make dev)
   if (process.env.LOCAL_ASYNC === '1' && !process.env.VERCEL) {
@@ -12,7 +14,7 @@ export async function enqueueJob({ job_id, url }) {
       fetch(workerUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-local-dev': '1' },
-        body: JSON.stringify({ job_id, url })
+        body: JSON.stringify(payload)
       }).catch((err) => {
         console.error('[local-queue] failed to dispatch to worker:', err.message);
       });
@@ -31,7 +33,7 @@ export async function enqueueJob({ job_id, url }) {
 
   return client.publishJSON({
     url: workerUrl,
-    body: { job_id, url },
+    body: payload,
     retries: 2,
     deduplicationId: job_id
   });
