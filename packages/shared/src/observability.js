@@ -115,6 +115,7 @@ export function initNodeObservability(component) {
       tags: { component }
     },
     beforeSend: scrubEvent,
+    traceLifecycle: 'static',
     beforeSendTransaction: scrubEvent
   });
 }

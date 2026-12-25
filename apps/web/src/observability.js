@@ -43,6 +43,7 @@ export function initFrontendObservability() {
       tags: { component: 'frontend' }
     },
     beforeSend: scrubBrowserEvent,
+    traceLifecycle: 'static',
     beforeSendTransaction: scrubBrowserEvent
   });
 }
