@@ -45,6 +45,22 @@ async function verifySignature(req, rawBody) {
   return receiver.verify({ signature, body: rawBody });
 }
 
+async function sendHeartbeat() {
+  const heartbeatUrl = (process.env.GLITCHTIP_HEARTBEAT_URL || '').trim();
+  if (!heartbeatUrl) return { sent: false, reason: 'not_configured' };
+
+  try {
+    const res = await fetch(heartbeatUrl, {
+      method: 'POST',
+      signal: AbortSignal.timeout(5000)
+    });
+    return { sent: res.ok, status: res.status };
+  } catch (err) {
+    console.error('[worker] heartbeat error:', err.message);
+    return { sent: false, error: err.message };
+  }
+}
+
 export function createWorkerHandler(deps = {}) {
   const dbGet = deps.getJobById || getJobById;
   const dbRun = deps.markJobRunning || markJobRunning;
@@ -52,11 +68,20 @@ export function createWorkerHandler(deps = {}) {
   const dbFail = deps.markJobFailed || markJobFailed;
   const runScraper = deps.scrapePage || scrapePage;
   const checkSig = deps.verifySignature || verifySignature;
+  const hasCustomDeps = Object.keys(deps).length > 0;
+  const pingHeartbeat = deps.sendHeartbeat || (
+    !hasCustomDeps ? sendHeartbeat : async () => ({ sent: false, reason: 'mocked' })
+  );
 
   return async function workerHandler(req, res) {
     const pathname = new URL(req.url, 'http://localhost').pathname;
     if (req.method === 'GET' && pathname === '/health') {
-      return sendJson(res, 200, { status: 'ok', service: 'quotes-cloud-worker' });
+      const heartbeat = await pingHeartbeat();
+      return sendJson(res, 200, {
+        status: 'ok',
+        service: 'quotes-cloud-worker',
+        heartbeat
+      });
     }
 
     if (req.method !== 'POST') {
@@ -186,6 +211,7 @@ export function createWorkerHandler(deps = {}) {
                 }
               );
 
+              await pingHeartbeat();
               rootSpan.setAttribute('job_status', 'done');
               return sendJson(res, 200, { ok: true, status: 'done', job_id: jobId });
             } catch (err) {

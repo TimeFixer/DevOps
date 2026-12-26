@@ -52,3 +52,23 @@ logs:
 clean:
 	rm -rf apps/web/dist apps/web/.vite .smoke-tmp
 	find . -name "*.log" -type f -delete
+
+# 10. Воспроизводимый инцидент: перевод /health API в 503 + генерация события ошибки
+incident:
+	node scripts/incident.mjs start
+
+# 11. Восстановление сервиса после инцидента + отправка heartbeat воркера
+recover:
+	node scripts/incident.mjs recover
+
+# 12. Комплексная проверка восстановления (API /health + Worker /health + E2E smoke)
+verify-recovery:
+	node scripts/incident.mjs verify
+
+# 13. Разовая отправка heartbeat воркера через /health
+heartbeat:
+	node scripts/incident.mjs heartbeat
+
+# 14. Периодический heartbeat воркера для демонстрации Up/Down монитора
+heartbeat-loop:
+	node scripts/incident.mjs heartbeat-loop

@@ -56,6 +56,8 @@ services:
       DEFAULT_FROM_EMAIL: ${GLITCHTIP_FROM_EMAIL:-alerts@quotes-scraper.local}
       ENABLE_ORGANIZATION_CREATION: "true"
       PROXY_ENV: "true"
+      GLITCHTIP_UPTIME_ALLOW_PRIVATE_IPS: "true"
+      GLITCHTIP_ALLOW_PRIVATE_IPS: "true"
       HTTP_PROXY: ${OUTBOUND_PROXY:-http://host.docker.internal:10809}
       HTTPS_PROXY: ${OUTBOUND_PROXY:-http://host.docker.internal:10809}
       NO_PROXY: "localhost,127.0.0.1,postgres,valkey,mailpit,glitchtip"

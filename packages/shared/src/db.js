@@ -74,3 +74,55 @@ export async function markJobFailed(id, errorMessage) {
   `;
   return rows[0] || null;
 }
+
+export async function ensureServiceControlTable() {
+  const sql = getSql();
+  await sql`
+    CREATE TABLE IF NOT EXISTS service_control (
+      key TEXT PRIMARY KEY,
+      active BOOLEAN NOT NULL DEFAULT FALSE,
+      reason TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `;
+}
+
+export async function getIncidentState() {
+  const sql = getSql();
+  try {
+    const rows = await sql`
+      SELECT active, reason, updated_at
+      FROM service_control
+      WHERE key = 'api_incident'
+      LIMIT 1
+    `;
+    if (!rows[0]) {
+      return { active: false, reason: null, updated_at: null };
+    }
+    return {
+      active: Boolean(rows[0].active),
+      reason: rows[0].reason || null,
+      updated_at: rows[0].updated_at || null
+    };
+  } catch (err) {
+    if (err?.code === '42P01') {
+      return { active: false, reason: null, updated_at: null };
+    }
+    throw err;
+  }
+}
+
+export async function setIncidentState(active, reason = null) {
+  const sql = getSql();
+  await ensureServiceControlTable();
+  const rows = await sql`
+    INSERT INTO service_control (key, active, reason, updated_at)
+    VALUES ('api_incident', ${Boolean(active)}, ${reason}, NOW())
+    ON CONFLICT (key) DO UPDATE
+      SET active = EXCLUDED.active,
+          reason = EXCLUDED.reason,
+          updated_at = NOW()
+    RETURNING key, active, reason, updated_at
+  `;
+  return rows[0];
+}

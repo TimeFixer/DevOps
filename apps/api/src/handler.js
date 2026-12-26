@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { createJob, getJobById, markJobFailed } from '@quotes/shared/db';
+import { createJob, getJobById, markJobFailed, getIncidentState } from '@quotes/shared/db';
 import { validateTargetUrl } from '@quotes/shared/validate';
 import { enqueueJob } from '@quotes/shared/queue';
 import {
@@ -94,6 +94,12 @@ export function createApiHandler(deps = {}) {
   const dbGet = deps.getJobById || getJobById;
   const dbFail = deps.markJobFailed || markJobFailed;
   const queuePublish = deps.enqueueJob || enqueueJob;
+  const hasCustomDeps = Object.keys(deps).length > 0;
+  const checkHealth = deps.checkHealth || (
+    !hasCustomDeps && process.env.DATABASE_URL
+      ? getIncidentState
+      : async () => ({ active: false, reason: null })
+  );
 
   return async function apiHandler(req, res) {
     applyCors(req, res);
@@ -111,7 +117,33 @@ export function createApiHandler(deps = {}) {
     }
 
     if (req.method === 'GET' && (pathname === '/' || pathname === '/health')) {
-      return sendJson(res, 200, { status: 'ok', service: 'quotes-cloud-api' });
+      try {
+        const incident = await checkHealth();
+        if (incident?.active) {
+          return sendJson(res, 503, {
+            status: 'degraded',
+            service: 'quotes-cloud-api',
+            incident: true,
+            reason: incident.reason || 'Incident simulation active',
+            updated_at: incident.updated_at || null
+          });
+        }
+        return sendJson(res, 200, {
+          status: 'ok',
+          service: 'quotes-cloud-api',
+          incident: false
+        });
+      } catch (err) {
+        console.error('[api] healthcheck failed:', err.message);
+        setJobContext({ component: 'api', jobId: 'healthcheck', operation: 'api.health', status: 'failed' });
+        Sentry.captureException(err);
+        await flushObservability();
+        return sendJson(res, 503, {
+          status: 'error',
+          service: 'quotes-cloud-api',
+          error: 'Database healthcheck failed'
+        });
+      }
     }
 
     const incomingTrace = {
